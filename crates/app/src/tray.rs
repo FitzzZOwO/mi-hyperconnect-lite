@@ -133,6 +133,9 @@ impl AppTray {
             .with_menu_on_left_click(false);
 
         // Windows: intentionally attach NO popup menu in either mode (Settings Hub has Send + Quit).
+        #[cfg(target_os = "linux")]
+        gtk::init().map_err(|e| anyhow::anyhow!("gtk init failed: {e}"))?;
+
         #[cfg(not(target_os = "windows"))]
         let (builder, menu_ids) = {
             let menu = Menu::new();
@@ -173,6 +176,10 @@ impl AppTray {
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
+        #[cfg(target_os = "linux")]
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
         #[cfg(not(target_os = "windows"))]
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.menu_ids.send {
@@ -356,7 +363,13 @@ pub fn run_daemon_tray_loop(
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let mut cur_show = initial_show;
     let mut cur_mode = initial_mode;
-    let mut tray: Option<AppTray> = AppTray::new(wake.clone(), cur_mode).ok();
+    let mut tray: Option<AppTray> = match AppTray::new(wake.clone(), cur_mode) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!("[tray] failed to create tray icon: {e:#}");
+            None
+        }
+    };
     if !cur_show && let Some(t) = &tray {
         t.set_visible(false);
     }

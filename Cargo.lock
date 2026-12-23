@@ -2409,6 +2409,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "gtk",
  "if-addrs",
  "image",
  "mi-core",
