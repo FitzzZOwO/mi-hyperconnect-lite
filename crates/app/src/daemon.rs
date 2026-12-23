@@ -36,6 +36,7 @@ pub enum DaemonCommand {
     RefreshDevices,
     ConnectDevice(DeviceEndpoint),
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
+    RespondIncomingOffer { offer_id: u64, accept: bool },
     UpdateConfig(AppConfig),
     UpdateWindowPos { is_send: bool, pos: [f32; 2] },
     StartService,
@@ -60,6 +61,15 @@ pub struct TransferSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IncomingOffer {
+    pub id: u64,
+    pub peer: String,
+    pub filename: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum DaemonEvent {
     AccountUpdated(Option<AccountRecord>),
     QrReady {
@@ -71,6 +81,7 @@ pub enum DaemonEvent {
     AppendSendFiles(Vec<PathBuf>),
     SessionState(String),
     TransferUpdated(Option<TransferSnapshot>),
+    IncomingOffers(Vec<IncomingOffer>),
     ClipboardToast {
         direction: String,
         preview: String,
@@ -90,6 +101,91 @@ pub type PeerConfirmOfferFn = Arc<
         + Sync
         + 'static,
 >;
+
+// Keep confirmation separate from transfer progress so concurrent peers cannot overwrite it.
+type OfferQueue = BTreeMap<u64, (IncomingOffer, tokio::sync::oneshot::Sender<bool>)>;
+#[derive(Default)]
+struct IncomingOfferBroker {
+    #[cfg(target_os = "linux")]
+    next_id: AtomicU64,
+    pending: Mutex<OfferQueue>,
+}
+impl IncomingOfferBroker {
+    fn emit_pending(pending: &OfferQueue, emit: &impl Fn(DaemonEvent)) {
+        emit(DaemonEvent::IncomingOffers(
+            pending.values().map(|(offer, _)| offer.clone()).collect(),
+        ));
+    }
+
+    fn respond(&self, id: u64, accept: bool, emit: &impl Fn(DaemonEvent)) {
+        let mut pending = lock_unpoisoned(&self.pending);
+        if let Some((_, reply)) = pending.remove(&id) {
+            let _ = reply.send(accept);
+            Self::emit_pending(&pending, emit);
+        }
+    }
+
+    fn clear(&self, emit: &impl Fn(DaemonEvent)) {
+        let mut pending = lock_unpoisoned(&self.pending);
+        if !pending.is_empty() {
+            for (_, (_, reply)) in std::mem::take(&mut *pending) {
+                let _ = reply.send(false);
+            }
+            Self::emit_pending(&pending, emit);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn callback(
+        self: &Arc<Self>,
+        emit: impl Fn(DaemonEvent) + Send + Sync + Clone + 'static,
+    ) -> PeerConfirmOfferFn {
+        let broker = self.clone();
+        Arc::new(move |peer, files| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let id = broker.next_id.fetch_add(1, Ordering::Relaxed);
+            let offer = IncomingOffer {
+                id,
+                peer: peer.chars().take(160).collect(),
+                filename: files
+                    .first()
+                    .map(|f| f.name.chars().take(160).collect())
+                    .unwrap_or_default(),
+                file_count: files.len(),
+                total_bytes: files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size)),
+            };
+            {
+                let mut pending = lock_unpoisoned(&broker.pending);
+                if pending.len() >= 16 {
+                    let _ = reply.send(false);
+                    return rx;
+                }
+                pending.insert(id, (offer, reply));
+                Self::emit_pending(&pending, &emit);
+            }
+            let broker = broker.clone();
+            let emit = emit.clone();
+            tokio::spawn(async move {
+                let start = tokio::time::Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let expired = {
+                        let pending = lock_unpoisoned(&broker.pending);
+                        let Some((_, response)) = pending.get(&id) else {
+                            break;
+                        };
+                        response.is_closed() || start.elapsed() >= Duration::from_secs(59)
+                    };
+                    if expired {
+                        broker.respond(id, false, &emit);
+                        break;
+                    }
+                }
+            });
+            rx
+        })
+    }
+}
 
 pub struct DaemonHandle {
     pub tx: tmpsc::Sender<DaemonCommand>,
@@ -471,16 +567,20 @@ where
                     DaemonEvent::QrStatus(s) => tracing::info!(target: "ui", "qr_status={s}"),
                     _ => {}
                 }
+                let incoming = matches!(&ev, DaemonEvent::IncomingOffers(offers) if !offers.is_empty());
                 on_event(&ev);
                 let _ = evt_tx.try_send(ev);
                 if let Some((ctx, visible)) = &repaint
-                    && visible.load(Ordering::Acquire)
+                    && (incoming || visible.load(Ordering::Acquire))
                 {
                     ctx.request_repaint();
                 }
             };
 
             rt.block_on(async move {
+                let incoming_offers = Arc::new(IncomingOfferBroker::default());
+                #[cfg(target_os = "linux")]
+                let confirm_offer = if confirm_offer.is_some() { Some(incoming_offers.callback(emit.clone())) } else { None };
                 let cache_dir = paths::data_dir().join("clipboard-cache");
 
                 // Destructive startup cleanup (including shared cache pruning) MUST only run from
@@ -1202,7 +1302,11 @@ where
                                     }
                                     emit(DaemonEvent::QrStatus("已取消扫码登录。".into()));
                                 }
+                                DaemonCommand::RespondIncomingOffer { offer_id, accept } => {
+                                    incoming_offers.respond(offer_id, accept, &emit);
+                                }
                                 DaemonCommand::Logout => {
+                                    incoming_offers.clear(&emit);
                                     account_epoch = account_epoch.wrapping_add(1);
                                     account_epoch_shared.store(account_epoch, Ordering::Release);
                                     if let Some(h) = qr_abort.take() {
@@ -1610,6 +1714,7 @@ where
                                     }
                                 }
                                 DaemonCommand::Shutdown => {
+                                    incoming_offers.clear(&emit);
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
@@ -2809,6 +2914,38 @@ mod win_clip {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_offer_broker_preserves_concurrent_offers_and_only_responds_once() {
+        let broker = std::sync::Arc::new(super::IncomingOfferBroker::default());
+        let snapshots = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = snapshots.clone();
+        let emit = move |ev| {
+            if let super::DaemonEvent::IncomingOffers(offers) = ev {
+                captured.lock().unwrap().push(offers);
+            }
+        };
+        let cb = broker.callback(emit.clone());
+        let mut first = cb("phone A".into(), &[]);
+        let second = cb("phone B".into(), &[]);
+        let ids: Vec<_> = snapshots
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        broker.respond(ids[0], true, &emit);
+        broker.respond(ids[0], false, &emit);
+        assert!(first.try_recv().unwrap());
+        assert_eq!(snapshots.lock().unwrap().last().unwrap().len(), 1);
+        broker.clear(&emit);
+        assert!(!second.await.unwrap());
+        assert!(snapshots.lock().unwrap().last().unwrap().is_empty());
+    }
+
     use super::*;
 
     #[test]

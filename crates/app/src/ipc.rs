@@ -187,6 +187,7 @@ pub struct DaemonSnapshot {
     pub devices: Vec<mi_core::discovery::DeviceEndpoint>,
     pub connected_peers: Vec<(Ipv4Addr, u16)>,
     pub pending_send_files: Vec<PathBuf>,
+    pub incoming_offers: Vec<crate::daemon::IncomingOffer>,
     pub session_state: String,
     pub logs: std::collections::VecDeque<String>,
 }
@@ -198,6 +199,7 @@ impl DaemonSnapshot {
             DaemonEvent::DevicesUpdated(d) => self.devices = d.clone(),
             DaemonEvent::ConnectedPeersUpdated(c) => self.connected_peers = c.clone(),
             DaemonEvent::SessionState(s) => self.session_state = s.clone(),
+            DaemonEvent::IncomingOffers(offers) => self.incoming_offers = offers.clone(),
             DaemonEvent::Log(l) => {
                 self.logs.push_back(l.clone());
                 while self.logs.len() > 120 {
@@ -213,6 +215,7 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(self.account.clone()),
             DaemonEvent::DevicesUpdated(self.devices.clone()),
             DaemonEvent::ConnectedPeersUpdated(self.connected_peers.clone()),
+            DaemonEvent::IncomingOffers(self.incoming_offers.clone()),
         ];
         if !self.session_state.is_empty() {
             out.push(DaemonEvent::SessionState(self.session_state.clone()));
@@ -632,6 +635,15 @@ pub fn spawn_settings_window() {
     if crate::win32_window::focus_existing_window_by_title("小米互联轻量版") {
         return;
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // A duplicate settings process sends an IPC show request before exiting. Do not
+        // spawn another process from that request while the real settings lock is held.
+        let Some(guard) = crate::single_instance::acquire_settings() else {
+            return;
+        };
+        drop(guard);
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -704,6 +716,23 @@ pub fn ensure_daemon_and_connect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_replays_and_clears_pending_incoming_offers() {
+        let mut snapshot = super::DaemonSnapshot::default();
+        snapshot.apply(&crate::daemon::DaemonEvent::IncomingOffers(vec![
+            crate::daemon::IncomingOffer {
+                id: 42,
+                peer: "phone".into(),
+                filename: "example.txt".into(),
+                file_count: 1,
+                total_bytes: 12,
+            },
+        ]));
+        assert!(snapshot.events().iter().any(|event| matches!(event, crate::daemon::DaemonEvent::IncomingOffers(items) if items.len()==1 && items[0].id==42)));
+        snapshot.apply(&crate::daemon::DaemonEvent::IncomingOffers(Vec::new()));
+        assert!(snapshot.events().iter().any(|event| matches!(event, crate::daemon::DaemonEvent::IncomingOffers(items) if items.is_empty())));
+    }
+
     use super::*;
 
     #[test]

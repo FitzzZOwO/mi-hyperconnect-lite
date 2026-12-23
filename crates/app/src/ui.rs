@@ -1,7 +1,7 @@
 //! Pixel-faithful Light-Mode 3-step wizard + Feature Hub matching Mi HyperConnect Lite v1.4.2.
 //! Every row uses explicit computed widths (zero nested right-to-left clipping/overlap bugs).
 use crate::{
-    daemon::{DaemonCommand, DaemonEvent, DaemonHandle, TransferSnapshot},
+    daemon::{DaemonCommand, DaemonEvent, DaemonHandle, IncomingOffer, TransferSnapshot},
     diagnostics::{self, DiagnosticReport, Severity},
     tray::{AppTray, TrayAction},
     win32_window,
@@ -105,6 +105,7 @@ pub struct MiApp {
     send_awaiting_since: Option<std::time::Instant>,
     send_result_overlay: Option<(bool, String, std::time::Instant)>,
     transfer: Option<TransferSnapshot>,
+    incoming_offers: Vec<IncomingOffer>,
     logs: VecDeque<String>,
     daemon: Option<DaemonHandle>,
     preview_mode: bool,
@@ -288,6 +289,7 @@ impl MiApp {
             send_awaiting_since: None,
             send_result_overlay: None,
             transfer: None,
+            incoming_offers: Vec::new(),
             logs: VecDeque::from([format!(
                 "小米互联轻量版 v{}（纯 Rust 原生协议）已启动",
                 env!("CARGO_PKG_VERSION")
@@ -598,6 +600,18 @@ impl MiApp {
                     }
                     self.transfer = t;
                 }
+                DaemonEvent::IncomingOffers(offers) => {
+                    if !offers.is_empty()
+                        && self.incoming_offers.is_empty()
+                        && self.screen != Screen::SendFiles
+                    {
+                        self.window_visible
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    self.incoming_offers = offers;
+                }
                 DaemonEvent::ClipboardToast { .. } => {}
                 DaemonEvent::Log(line) => {
                     self.logs.push_back(line);
@@ -606,6 +620,9 @@ impl MiApp {
                     }
                 }
             }
+        }
+        if daemon_disconnected {
+            self.incoming_offers.clear();
         }
         if daemon_disconnected
             && handle_send_channel_disconnected(
@@ -2690,6 +2707,7 @@ impl eframe::App for MiApp {
             });
 
         self.render_modals(ctx);
+        self.render_incoming_offer(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2709,6 +2727,58 @@ impl eframe::App for MiApp {
             && !d.is_remote_ipc
         {
             let _ = d.tx.try_send(DaemonCommand::Shutdown);
+        }
+    }
+}
+
+impl MiApp {
+    fn render_incoming_offer(&mut self, ctx: &egui::Context) {
+        if self.screen == Screen::SendFiles {
+            return;
+        }
+        let Some(offer) = self.incoming_offers.first().cloned() else {
+            return;
+        };
+        let mut choice = None;
+        egui::Window::new("收到文件传输请求")
+            .id(egui::Id::new("incoming_file_offer"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(340.0, 160.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&offer.peer).strong());
+                ui.label(&offer.filename);
+                ui.label(format!(
+                    "{} 个文件 · {}",
+                    offer.file_count,
+                    crate::daemon::format_bytes(offer.total_bytes)
+                ));
+                if self.incoming_offers.len() > 1 {
+                    ui.label(format!("另有 {} 项请求", self.incoming_offers.len() - 1));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "接收", 110.0, 32.0).clicked() {
+                        choice = Some(true);
+                    }
+                    if soft_button(ui, "拒绝", Vec2::new(110.0, 32.0)).clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+        if let Some(accept) = choice
+            && let Some(daemon) = &self.daemon
+            && daemon
+                .tx
+                .try_send(DaemonCommand::RespondIncomingOffer {
+                    offer_id: offer.id,
+                    accept,
+                })
+                .is_ok()
+        {
+            self.incoming_offers.retain(|o| o.id != offer.id);
         }
     }
 }

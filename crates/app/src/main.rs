@@ -322,6 +322,10 @@ fn run_daemon_host(config: AppConfig) {
             }
             let _ = bcast_ev.send(ev.clone());
             match ev {
+                #[cfg(target_os = "linux")]
+                DaemonEvent::IncomingOffers(offers) if !offers.is_empty() => {
+                    ipc::spawn_settings_window();
+                }
                 DaemonEvent::TransferUpdated(snap) => {
                     if snap.as_ref().is_none_or(|s| s.show_popup) {
                         let _ = popup_ev.send(popup_win32::PopupUpdate::Transfer(snap.clone()));
