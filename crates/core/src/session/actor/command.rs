@@ -39,6 +39,29 @@ impl PhysicalActor {
                     }
                 }
             }
+            Command::RetireSecondary { reason, reply } => {
+                let has_other_service = self.connections.values().any(|c| {
+                    c.physical == 1
+                        && c.service != crate::session::NETWORKING
+                        && c.channel.as_ref().is_none_or(|ch| {
+                            !ch.inner.closed.load(std::sync::atomic::Ordering::Acquire)
+                        })
+                });
+                let result = if self.upgrade.is_some() || has_other_service {
+                    tracing::debug!(
+                        target: "session",
+                        "[session] session={} skipping retire_secondary ({reason}): upgrade_pending={} other_services={has_other_service}",
+                        self.session.log_id(),
+                        self.upgrade.is_some()
+                    );
+                    Ok(())
+                } else if self.secondary.is_some() || self.secondary_ready {
+                    self.retire_secondary(&reason).await
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
             Command::Open {
                 service,
                 trust,

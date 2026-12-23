@@ -233,7 +233,85 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::{ffi::CString, net::Ipv4Addr, os::fd::AsRawFd};
+
+    const SOL_SOCKET: i32 = 1;
+    const SO_BINDTODEVICE: i32 = 25;
+
+    unsafe extern "C" {
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const core::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
+    }
+
+    fn interface_for_ipv4(local_ip: Ipv4Addr) -> Option<(String, Option<u32>)> {
+        if local_ip.is_unspecified() || local_ip.is_loopback() {
+            return None;
+        }
+        let ifaces = if_addrs::get_if_addrs().ok()?;
+        for iface in ifaces {
+            if let std::net::IpAddr::V4(v4) = iface.ip()
+                && v4 == local_ip
+            {
+                return Some((iface.name, iface.index));
+            }
+        }
+        None
+    }
+
+    pub fn interface_index_for_ipv4(local_ip: Ipv4Addr) -> Option<u32> {
+        interface_for_ipv4(local_ip).and_then(|(_, idx)| idx)
+    }
+
+    /// Pin sockets on Linux to the interface owning `local_ip` using `SO_BINDTODEVICE`
+    /// (unprivileged since Linux 5.7). Keeps Ethernet sessions alive when Wi-Fi switches
+    /// to a P2P SoftAP and bypasses TUN proxy policy routes.
+    pub fn apply_unicast_if<S: AsRawFd>(socket: &S, local_ip: Ipv4Addr) {
+        let Some((name, _)) = interface_for_ipv4(local_ip) else {
+            return;
+        };
+        let Ok(c_name) = CString::new(name.as_str()) else {
+            return;
+        };
+        let bytes = c_name.as_bytes_with_nul();
+        // SAFETY: `socket.as_raw_fd()` is a valid open socket owned by the caller,
+        // and `bytes` is a valid NUL-terminated buffer live for the duration of `setsockopt`.
+        let rc = unsafe {
+            setsockopt(
+                socket.as_raw_fd(),
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                bytes.as_ptr().cast(),
+                bytes.len() as u32,
+            )
+        };
+        if rc == 0 {
+            tracing::debug!(
+                "LAN socket pinned to physical interface={name} ({local_ip}) via SO_BINDTODEVICE"
+            );
+        } else {
+            tracing::warn!(
+                "SO_BINDTODEVICE failed on interface={name} ({local_ip}): {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    pub fn tune_tcp_stream_buffers(_stream: &tokio::net::TcpStream, _size_bytes: i32) {}
+
+    pub fn is_tunnel_or_virtual_adapter_ip(local_ip: Ipv4Addr) -> bool {
+        let [a, b, ..] = local_ip.octets();
+        a == 198 && (b == 18 || b == 19)
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod imp {
     use std::net::Ipv4Addr;
 

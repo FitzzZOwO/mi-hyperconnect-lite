@@ -287,6 +287,17 @@ impl Session {
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {
         crate::common::lock_or_recover(&self.inner.peer_lan, "session.peer_lan").clone()
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn supports_p2p_gc(&self) -> bool {
+        self.inner
+            .options
+            .wifi_capabilities
+            .is_some_and(crate::WifiCapabilities::supports_gc)
+    }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn p2p_device_address(&self) -> Option<&str> {
+        self.inner.options.p2p_device_address.as_deref()
+    }
     pub(crate) fn peer_service_data(&self, unique_name: &str) -> Option<Vec<u8>> {
         crate::common::lock_or_recover(&self.inner.peer_services, "session.peer_services")
             .get(unique_name)
@@ -480,7 +491,7 @@ impl Session {
             .await?;
         wait.await?
     }
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) async fn upgrade_physical(
         &self,
         params: crate::session::UpgradePhysicalParams,
@@ -490,6 +501,18 @@ impl Session {
         self.inner
             .commands
             .send(Command::UpgradePhysical { params, reply })
+            .await?;
+        wait.await?
+    }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn retire_secondary(&self, reason: &str) -> Result<()> {
+        let (reply, wait) = oneshot::channel();
+        self.inner
+            .commands
+            .send(Command::RetireSecondary {
+                reason: reason.to_owned(),
+                reply,
+            })
             .await?;
         wait.await?
     }

@@ -33,11 +33,176 @@ use prost::Message as _;
 
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(target_os = "linux")]
+const P2P_OFFER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const P2P_JOIN_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const CHUNK_SIZE: usize = 256 * 1024;
 const MAX_CONTROL_SIZE: usize = 16 * 1024 * 1024;
 const TRICKLE_WINDOW: Duration = Duration::from_secs(30);
 const MIN_TRANSFER_BYTES_PER_SEC: u64 = 16 * 1024;
 const MIN_BYTES_PER_WINDOW: u64 = TRICKLE_WINDOW.as_secs() * MIN_TRANSFER_BYTES_PER_SEC;
+
+#[cfg(target_os = "linux")]
+struct SecondaryP2pGuard {
+    session: crate::session::Session,
+    active: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl SecondaryP2pGuard {
+    fn new(session: crate::session::Session, active: bool) -> Self {
+        Self { session, active }
+    }
+
+    async fn retire(&mut self, reason: &str) {
+        if self.active {
+            self.active = false;
+            let _ = self.session.retire_secondary(reason).await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SecondaryP2pGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let sess = self.session.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = sess.retire_secondary("outbound P2P send dropped").await;
+                });
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct SecondaryP2pGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl SecondaryP2pGuard {
+    async fn retire(&mut self, _reason: &str) {}
+}
+
+#[cfg(target_os = "linux")]
+async fn try_upgrade_send_to_p2p(session: &crate::session::Session, context: &TaskContext) -> bool {
+    if session.link_kind() == Some(crate::session::LinkKind::Direct) || !session.supports_p2p_gc() {
+        return false;
+    }
+    let address = session.p2p_device_address().unwrap_or("02:00:00:00:00:00");
+    let query = crate::protocol::messages::upgrade::query(
+        address,
+        crate::protocol::messages::upgrade::UpgradeMedium::P2p,
+    );
+    let mut events = session.events();
+    let full = match session.begin_link_upgrade(&query, P2P_OFFER_TIMEOUT).await {
+        Ok(full) => full,
+        Err(err) => {
+            tracing::info!("[mishare send] P2P upgrade unavailable, using LAN: {err:#}");
+            return false;
+        }
+    };
+    tracing::info!(
+        "[mishare send] session={} requested outbound P2P upgrade (GC-only) full={full}",
+        session.log_id()
+    );
+    let mut saw_offer = false;
+    let mut deadline = Instant::now() + P2P_OFFER_TIMEOUT;
+    loop {
+        if session.link_kind() == Some(crate::session::LinkKind::Direct) {
+            if !saw_offer {
+                let _ = session.cancel_link_upgrade(full).await;
+                return false;
+            }
+            tracing::info!(
+                "[mishare send] session={} P2P upgrade ready full={full}",
+                session.log_id()
+            );
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            tracing::info!(
+                "[mishare send] session={} P2P upgrade timed out (saw_offer={saw_offer}), falling back to LAN",
+                session.log_id()
+            );
+            let _ = session.cancel_link_upgrade(full).await;
+            if saw_offer && session.link_kind() == Some(crate::session::LinkKind::Direct) {
+                let _ = session
+                    .retire_secondary("outbound P2P upgrade timed out after commit")
+                    .await;
+            }
+            return false;
+        }
+        let remain = deadline - now;
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => {
+                let _ = session.cancel_link_upgrade(full).await;
+                if saw_offer && session.link_kind() == Some(crate::session::LinkKind::Direct) {
+                    let _ = session.retire_secondary("outbound P2P upgrade cancelled").await;
+                }
+                return false;
+            }
+            _ = tokio::time::sleep(remain) => {
+                tracing::info!(
+                    "[mishare send] session={} P2P upgrade timed out (saw_offer={saw_offer}), falling back to LAN",
+                    session.log_id()
+                );
+                let _ = session.cancel_link_upgrade(full).await;
+                if saw_offer && session.link_kind() == Some(crate::session::LinkKind::Direct) {
+                    let _ = session
+                        .retire_secondary("outbound P2P upgrade timed out after commit")
+                        .await;
+                }
+                return false;
+            }
+            ev = events.recv() => match ev {
+                Ok(crate::session::SessionEvent::LinkUpgrade { full: ev_full, frame, .. })
+                    if ev_full == full =>
+                {
+                    if matches!(
+                        crate::protocol::messages::upgrade::UpgradeOffer::decode(&frame),
+                        Ok(Some(offer)) if offer.medium.is_p2p()
+                    ) {
+                        saw_offer = true;
+                        deadline = Instant::now() + P2P_JOIN_WAIT_TIMEOUT;
+                    }
+                }
+                Ok(crate::session::SessionEvent::State(crate::session::SessionState::Active {
+                    kind: crate::session::LinkKind::Direct,
+                })) => {
+                    if !saw_offer {
+                        let _ = session.cancel_link_upgrade(full).await;
+                        return false;
+                    }
+                    tracing::info!(
+                        "[mishare send] session={} P2P upgrade active full={full}",
+                        session.log_id()
+                    );
+                    return true;
+                }
+                Ok(crate::session::SessionEvent::LinkUpgradeFailed { full: ev_full, reason })
+                    if ev_full == full =>
+                {
+                    tracing::info!(
+                        "[mishare send] session={} P2P upgrade rejected/failed ({reason}), falling back to LAN",
+                        session.log_id()
+                    );
+                    return false;
+                }
+                Ok(crate::session::SessionEvent::Disconnected(_))
+                | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return false;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                _ => {}
+            }
+        }
+    }
+}
 
 impl MiShare {
     pub(super) async fn send_express(
@@ -47,6 +212,15 @@ impl MiShare {
     ) -> Result<TransferSummary> {
         let start = Instant::now();
         context.emit(TransferEvent::WaitingForPhone);
+        // Upgrade outbound sends on Linux to Wi-Fi Direct P2P (GC-only, phone stays GO) so
+        // MiExpress TCP bypasses the LAN router; falls back to LAN on timeout/rejection.
+        #[cfg(target_os = "linux")]
+        let mut p2p_guard = {
+            let upgraded = try_upgrade_send_to_p2p(&self.session, context).await;
+            SecondaryP2pGuard::new(self.session.clone(), upgraded)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut p2p_guard = SecondaryP2pGuard;
         let initial_link = express::initial_link();
         // Overlap SHA-256 manifest hashing with MiExpress control-channel & TCP handshake
         // so large files start transferring with minimal pre-send delay.
@@ -86,12 +260,17 @@ impl MiShare {
                 (Ok(out), Ok(conn)) => (out, conn),
                 (Err(e), Ok((channel, _, _))) => {
                     let _ = channel.close().await;
+                    p2p_guard.retire("outbound P2P send prepare failed").await;
                     return Err(e);
                 }
-                (_, Err(e)) => return Err(e),
+                (_, Err(e)) => {
+                    p2p_guard.retire("outbound P2P send setup failed").await;
+                    return Err(e);
+                }
             };
         if let Err(error) = context.check_cancel() {
             let _ = channel.close().await;
+            p2p_guard.retire("outbound P2P send cancelled").await;
             return Err(error);
         }
         tracing::info!(
@@ -103,6 +282,7 @@ impl MiShare {
         if let Err(error) = channel.close().await {
             tracing::debug!("[mishare send] close MiExpress channel: {error:#}");
         }
+        p2p_guard.retire("outbound P2P send completed").await;
         result
     }
 }

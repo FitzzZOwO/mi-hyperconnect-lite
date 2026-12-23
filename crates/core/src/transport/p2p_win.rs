@@ -16,13 +16,13 @@ static P2P_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "windows")]
 static JOIN_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 const P2P_SETTLE_GRACE: Duration = Duration::from_secs(9);
 
 /// Decides whether the post-join P2P watcher should exit, clean up the temporary WLAN profile,
 /// and release `JOIN_IN_PROGRESS`. Waits up to `grace` when `Direct` has not been observed yet
 /// so a phone cancelling before the watcher's first poll still triggers cleanup instead of leaking.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 fn should_exit_p2p_watch(
     is_closed: bool,
     current_kind: Option<crate::session::LinkKind>,
@@ -46,18 +46,27 @@ pub fn is_p2p_busy() -> bool {
     P2P_ACTIVE_COUNT.load(Ordering::Acquire) > 0
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 struct P2pBusyGuard;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 impl P2pBusyGuard {
+    #[cfg(target_os = "windows")]
     fn enter() -> Self {
         P2P_ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
         Self
     }
+
+    #[cfg(target_os = "linux")]
+    fn try_enter() -> Option<Self> {
+        P2P_ACTIVE_COUNT
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 impl Drop for P2pBusyGuard {
     fn drop(&mut self) {
         P2P_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
@@ -1553,7 +1562,564 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{P2P_SETTLE_GRACE, WlanAdapterInfo, should_exit_p2p_watch};
+    use crate::{
+        Result,
+        protocol::messages::upgrade::{self, UpgradeOffer},
+        session::{LinkKind, Session, SessionEvent, SessionState, UpgradePhysicalParams},
+        transport::{lan::PhysicalIo, link::MEDIUM_P2P, net_bypass},
+    };
+    use anyhow::{Context, bail, ensure};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        process::{Command, Output},
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use tokio::sync::broadcast;
+
+    const JOIN_TIMEOUT: Duration = Duration::from_secs(14);
+
+    fn run_nmcli(args: &[&str]) -> std::io::Result<Output> {
+        Command::new("nmcli").env("LC_ALL", "C").args(args).output()
+    }
+
+    pub(super) fn split_nmcli_terse_fields(line: &str) -> Vec<String> {
+        let mut fields = Vec::new();
+        let mut cur = String::new();
+        let mut escaped = false;
+        for ch in line.chars() {
+            if escaped {
+                cur.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == ':' {
+                fields.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(ch);
+            }
+        }
+        fields.push(cur);
+        fields
+    }
+
+    pub(super) fn parse_nmcli_wifi_device(output: &str) -> Option<String> {
+        let mut fallback: Option<String> = None;
+        for line in output.lines() {
+            let fields = split_nmcli_terse_fields(line.trim());
+            if fields.len() < 3 {
+                continue;
+            }
+            let dev = fields[0].trim();
+            let dev_type = fields[1].trim();
+            let state = fields[2].trim();
+            if dev.is_empty() || dev_type != "wifi" {
+                continue;
+            }
+            if state == "unavailable" || state == "unmanaged" {
+                continue;
+            }
+            if state == "connected" {
+                return Some(dev.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(dev.to_string());
+            }
+        }
+        fallback
+    }
+
+    pub(super) fn parse_nmcli_active_wifi_uuid(output: &str, iface: &str) -> Option<String> {
+        for line in output.lines() {
+            let fields = split_nmcli_terse_fields(line.trim());
+            if fields.len() < 3 {
+                continue;
+            }
+            let uuid = fields[0].trim();
+            let conn_type = fields[1].trim();
+            let dev = fields[2].trim();
+            if !uuid.is_empty() && conn_type == "802-11-wireless" && dev == iface {
+                return Some(uuid.to_string());
+            }
+        }
+        None
+    }
+
+    fn read_iface_mac(iface: &str) -> Option<String> {
+        let path = format!("/sys/class/net/{iface}/address");
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let mac = raw.trim().to_ascii_lowercase();
+            if mac.len() == 17 && mac != "00:00:00:00:00:00" {
+                return Some(mac);
+            }
+        }
+        let out = run_nmcli(&["-g", "GENERAL.HWADDR", "device", "show", iface]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let mac = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .replace("\\:", ":")
+            .to_ascii_lowercase();
+        if mac.len() == 17 && mac != "00:00:00:00:00:00" {
+            Some(mac)
+        } else {
+            None
+        }
+    }
+
+    fn current_wifi_connection_uuid(iface: &str) -> Option<String> {
+        let out = run_nmcli(&[
+            "-t",
+            "-f",
+            "UUID,TYPE,DEVICE",
+            "connection",
+            "show",
+            "--active",
+        ])
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_nmcli_active_wifi_uuid(&text, iface)
+    }
+
+    pub fn cleanup_stale_p2p_state() {
+        let Ok(out) = run_nmcli(&["-t", "-f", "UUID,NAME", "connection", "show"]) else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let fields = split_nmcli_terse_fields(line.trim());
+            if fields.len() >= 2 && fields[1].starts_with("mi-p2p-") {
+                tracing::info!("[p2p] removing stale NetworkManager profile={}", fields[1]);
+                let _ = run_nmcli(&["connection", "delete", "uuid", &fields[0]]);
+            }
+        }
+    }
+
+    pub fn detect_windows_wlan() -> Option<WlanAdapterInfo> {
+        static CLEANED_STALE: std::sync::Once = std::sync::Once::new();
+        CLEANED_STALE.call_once(cleanup_stale_p2p_state);
+        let out = run_nmcli(&["-t", "-f", "DEVICE,TYPE,STATE", "device"]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let iface = parse_nmcli_wifi_device(&text)?;
+        let mac = read_iface_mac(&iface)?;
+        let connected_ssid = current_wifi_connection_uuid(&iface);
+        Some(WlanAdapterInfo {
+            interface_name: iface,
+            mac_address: mac,
+            connected_ssid,
+        })
+    }
+
+    struct LinuxP2pProfileGuard {
+        iface: String,
+        temp_conn_name: String,
+        prev_conn_uuid: Option<String>,
+        cleaned: bool,
+    }
+
+    impl LinuxP2pProfileGuard {
+        fn cleanup(&mut self) {
+            if self.cleaned {
+                return;
+            }
+            self.cleaned = true;
+            tracing::info!(
+                "[p2p] cleaning up temporary NetworkManager profile={} iface={} restore_uuid={:?}",
+                self.temp_conn_name,
+                self.iface,
+                self.prev_conn_uuid
+            );
+            let _ = run_nmcli(&["connection", "delete", "id", &self.temp_conn_name]);
+            if let Some(ref prev_uuid) = self.prev_conn_uuid {
+                let res = run_nmcli(&[
+                    "-w",
+                    "15",
+                    "connection",
+                    "up",
+                    "uuid",
+                    prev_uuid,
+                    "ifname",
+                    &self.iface,
+                ]);
+                match res {
+                    Ok(out) if out.status.success() => {
+                        tracing::info!("[p2p] restored previous Wi-Fi connection uuid={prev_uuid}");
+                    }
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        tracing::warn!(
+                            "[p2p] failed to restore previous Wi-Fi connection uuid={prev_uuid}: {}",
+                            stderr.trim()
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "[p2p] failed to invoke nmcli to restore Wi-Fi uuid={prev_uuid}: {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for LinuxP2pProfileGuard {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    fn find_p2p_local_ip(
+        iface: &str,
+        kcp_ip: Ipv4Addr,
+        client_ip: Option<Ipv4Addr>,
+    ) -> Option<Ipv4Addr> {
+        let ifaces = if_addrs::get_if_addrs().ok()?;
+        let prefix = kcp_ip.octets();
+        if let Some(exact) = client_ip {
+            for i in &ifaces {
+                if i.name == iface
+                    && let std::net::IpAddr::V4(v4) = i.ip()
+                    && v4 == exact
+                {
+                    return Some(v4);
+                }
+            }
+        }
+        for i in &ifaces {
+            if i.name == iface
+                && let std::net::IpAddr::V4(v4) = i.ip()
+                && !v4.is_loopback()
+                && !v4.is_unspecified()
+                && v4.octets()[..3] == prefix[..3]
+            {
+                return Some(v4);
+            }
+        }
+        None
+    }
+
+    fn join_softap_blocking(
+        iface: &str,
+        ssid: &str,
+        password: &str,
+        kcp_ip: Ipv4Addr,
+        client_ip: Option<Ipv4Addr>,
+        deadline: Instant,
+    ) -> Result<(Ipv4Addr, LinuxP2pProfileGuard)> {
+        ensure!(
+            !ssid.is_empty() && ssid.len() <= 32,
+            "invalid P2P SSID length"
+        );
+        ensure!(!password.is_empty(), "empty P2P passphrase");
+
+        let prev_conn_uuid = current_wifi_connection_uuid(iface);
+        let temp_conn_name = format!("mi-p2p-{}", uuid::Uuid::new_v4().simple());
+
+        if let Ok(out) = run_nmcli(&["device", "wifi", "rescan", "ifname", iface, "ssid", ssid])
+            && !out.status.success()
+        {
+            let _ = run_nmcli(&["device", "wifi", "rescan", "ifname", iface]);
+        }
+
+        let add_out = run_nmcli(&[
+            "connection",
+            "add",
+            "type",
+            "wifi",
+            "con-name",
+            &temp_conn_name,
+            "ifname",
+            iface,
+            "ssid",
+            ssid,
+            "--",
+            "connection.autoconnect",
+            "no",
+            "wifi-sec.key-mgmt",
+            "wpa-psk",
+            "wifi-sec.psk",
+            password,
+            "ipv4.method",
+            "auto",
+            "ipv4.never-default",
+            "yes",
+            "ipv6.method",
+            "ignore",
+        ])
+        .context("invoke nmcli connection add")?;
+
+        if !add_out.status.success() {
+            let stderr = String::from_utf8_lossy(&add_out.stderr);
+            bail!(
+                "nmcli connection add failed (status={:?}): {}",
+                add_out.status.code(),
+                stderr.trim()
+            );
+        }
+
+        let mut guard = LinuxP2pProfileGuard {
+            iface: iface.to_string(),
+            temp_conn_name: temp_conn_name.clone(),
+            prev_conn_uuid,
+            cleaned: false,
+        };
+
+        let mut last_err = String::new();
+        let mut last_rescan = Instant::now();
+        let mut issued_connect = false;
+        while Instant::now() < deadline {
+            if issued_connect && let Some(local_ip) = find_p2p_local_ip(iface, kcp_ip, client_ip) {
+                tracing::info!(
+                    "[p2p] joined phone GO subnet via nmcli interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
+                );
+                return Ok((local_ip, guard));
+            }
+            let wait_secs = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1)
+                .to_string();
+            issued_connect = true;
+            match run_nmcli(&[
+                "-w",
+                &wait_secs,
+                "connection",
+                "up",
+                "id",
+                &temp_conn_name,
+                "ifname",
+                iface,
+            ]) {
+                Ok(out) if out.status.success() => {
+                    for _ in 0..20 {
+                        if let Some(local_ip) = find_p2p_local_ip(iface, kcp_ip, client_ip) {
+                            tracing::info!(
+                                "[p2p] joined phone GO subnet via nmcli interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
+                            );
+                            return Ok((local_ip, guard));
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                Ok(out) => {
+                    last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if last_rescan.elapsed() >= Duration::from_secs(3) {
+                        let _ =
+                            run_nmcli(&["device", "wifi", "rescan", "ifname", iface, "ssid", ssid]);
+                        last_rescan = Instant::now();
+                    }
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+
+        guard.cleanup();
+        if last_err.is_empty() {
+            bail!("timed out waiting for DHCP address in P2P subnet {kcp_ip}/24 on {iface}");
+        } else {
+            bail!("timed out joining P2P SoftAP on {iface} (subnet {kcp_ip}/24): {last_err}");
+        }
+    }
+
+    async fn handle_offer(
+        session: &Session,
+        full: u32,
+        offer: UpgradeOffer,
+        iface: String,
+        own_mac: String,
+        timeout: Duration,
+    ) -> Result<()> {
+        if !offer.medium.is_p2p() {
+            return Ok(());
+        }
+        // Serialize WLAN SoftAP join/restore across concurrent sessions so one phone
+        // cannot capture another phone's temporary `mi-p2p-*` profile as `prev_conn_uuid`.
+        let Some(busy_guard) = super::P2pBusyGuard::try_enter() else {
+            tracing::info!(
+                "[p2p] session={} ignoring overlapping P2P offer full={full}: WLAN adapter busy",
+                session.log_id()
+            );
+            let _ = session.cancel_link_upgrade(full).await;
+            return Ok(());
+        };
+        let deadline = Instant::now() + timeout;
+        let ssid = offer.wifi.ssid.clone();
+        let password = offer.wifi.password.clone();
+        let kcp_ip = offer.wifi.kcp_ip;
+        let kcp_port = offer.wifi.kcp_port;
+        let client_ip = offer.wifi.client_ip;
+        let server_id = offer.server_id.clone();
+
+        tracing::info!(
+            "[p2p] joining phone GO ssid={ssid} ch={} kcp={kcp_ip}:{kcp_port} via interface={iface}",
+            offer.wifi.channel
+        );
+
+        let (local_ip, mut guard) = tokio::task::spawn_blocking(move || {
+            join_softap_blocking(&iface, &ssid, &password, kcp_ip, client_ip, deadline)
+        })
+        .await
+        .context("P2P join worker panicked")??;
+
+        let socket = match net_bypass::bind_udp_to_local(local_ip).await {
+            Ok(sock) => Arc::new(sock),
+            Err(e) => {
+                let _ = tokio::task::spawn_blocking(move || guard.cleanup()).await;
+                return Err(anyhow::Error::from(e).context("bind secondary P2P UDP socket"));
+            }
+        };
+        let tunnel_port = socket.local_addr().ok().map(|a| a.port());
+        let introduction = upgrade::introduction(
+            session.account().short_id().as_bytes(),
+            &server_id,
+            &own_mac,
+            offer.medium,
+        );
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(4));
+
+        if let Err(e) = session
+            .upgrade_physical(UpgradePhysicalParams {
+                io: PhysicalIo {
+                    socket,
+                    peer: SocketAddr::from((kcp_ip, kcp_port)),
+                    incoming: None,
+                },
+                medium: MEDIUM_P2P,
+                full,
+                introduction,
+                tunnel_port,
+                local: local_ip,
+                peer: kcp_ip,
+                timeout: remaining,
+            })
+            .await
+        {
+            let _ = session.cancel_link_upgrade(full).await;
+            let _ = tokio::task::spawn_blocking(move || guard.cleanup()).await;
+            return Err(e.context("attach secondary P2P physical link"));
+        }
+
+        tracing::info!(
+            "[p2p] session={} secondary P2P link active: {local_ip} -> {kcp_ip}:{kcp_port}",
+            session.log_id()
+        );
+
+        let sess_watch = session.clone();
+        let mut events = session.events();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let mut observed_direct = sess_watch.link_kind() == Some(LinkKind::Direct);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        if should_exit_p2p_watch(
+                            sess_watch.is_closed(),
+                            sess_watch.link_kind(),
+                            &mut observed_direct,
+                            started.elapsed(),
+                            P2P_SETTLE_GRACE,
+                        ) {
+                            break;
+                        }
+                    }
+                    ev = events.recv() => match ev {
+                        Ok(SessionEvent::State(SessionState::Active { kind })) => {
+                            if should_exit_p2p_watch(
+                                false,
+                                Some(kind),
+                                &mut observed_direct,
+                                started.elapsed(),
+                                P2P_SETTLE_GRACE,
+                            ) {
+                                break;
+                            }
+                        }
+                        Ok(SessionEvent::Disconnected(_))
+                        | Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        _ => {}
+                    }
+                }
+            }
+            let _ = tokio::task::spawn_blocking(move || guard.cleanup()).await;
+            drop(busy_guard);
+        });
+
+        Ok(())
+    }
+
+    pub fn spawn_inbound_p2p_handler(
+        session: Session,
+        wlan_iface: String,
+        own_mac: String,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut events = session.events();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    // Intentionally handle both inbound (`outgoing: false`) and Linux
+                    // outbound GC-only (`outgoing: true`) `ServerAvailable` offers.
+                    Ok(SessionEvent::LinkUpgrade { full, frame, .. }) => {
+                        match UpgradeOffer::decode(&frame) {
+                            Ok(Some(offer)) if offer.medium.is_p2p() => {
+                                if let Err(err) = handle_offer(
+                                    &session,
+                                    full,
+                                    offer,
+                                    wlan_iface.clone(),
+                                    own_mac.clone(),
+                                    JOIN_TIMEOUT,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        "[p2p] session={} P2P upgrade failed full={full}: {err:#}",
+                                        session.log_id()
+                                    );
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    "[p2p] session={} failed to decode LinkUpgrade offer full={full}: {err:#}",
+                                    session.log_id()
+                                );
+                                let _ = session.cancel_link_upgrade(full).await;
+                            }
+                        }
+                    }
+                    Ok(SessionEvent::Disconnected(_))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    _ => {}
+                }
+            }
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod imp {
     use super::WlanAdapterInfo;
     use crate::session::Session;
@@ -1746,5 +2312,56 @@ There is 1 interface on the system:
             me,
             my_start.map(|t| t.saturating_add(1))
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::imp::{
+        parse_nmcli_active_wifi_uuid, parse_nmcli_wifi_device, split_nmcli_terse_fields,
+    };
+
+    #[test]
+    fn splits_nmcli_terse_fields_with_escapes() {
+        let fields = split_nmcli_terse_fields(r"aa\:bb:802-11-wireless:wlp0s20f3");
+        assert_eq!(fields, vec!["aa:bb", "802-11-wireless", "wlp0s20f3"]);
+    }
+
+    #[test]
+    fn picks_connected_wifi_and_skips_p2p_or_unavailable() {
+        let sample = "\
+enp0s31f6:ethernet:connected
+wlan0:wifi:unavailable
+wlan1:wifi:disconnected
+p2p-dev-wlp0s20f3:wifi-p2p:disconnected
+wlp0s20f3:wifi:connected
+";
+        assert_eq!(
+            parse_nmcli_wifi_device(sample).as_deref(),
+            Some("wlp0s20f3")
+        );
+
+        let only_disconnected = "\
+wlan0:wifi:unavailable
+wlan1:wifi:disconnected
+p2p-dev-wlan1:wifi-p2p:disconnected
+";
+        assert_eq!(
+            parse_nmcli_wifi_device(only_disconnected).as_deref(),
+            Some("wlan1")
+        );
+    }
+
+    #[test]
+    fn extracts_active_wifi_uuid_for_matching_interface() {
+        let sample = "\
+3c53f1b6-1194-3826-999d-caa7f89a103b:802-3-ethernet:enp0s31f6
+bfb65888-ca06-4865-b624-41f0b38a9fae:802-11-wireless:wlp0s20f3
+";
+        assert_eq!(
+            parse_nmcli_active_wifi_uuid(sample, "wlp0s20f3").as_deref(),
+            Some("bfb65888-ca06-4865-b624-41f0b38a9fae")
+        );
+        assert_eq!(parse_nmcli_active_wifi_uuid(sample, "wlan0"), None);
     }
 }

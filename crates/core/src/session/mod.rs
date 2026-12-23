@@ -211,13 +211,13 @@ pub(crate) struct UpgradePhysicalParams {
 }
 
 enum Command {
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     BeginLinkUpgrade {
         query: Vec<u8>,
         timeout: Duration,
         reply: oneshot::Sender<Result<u32>>,
     },
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     CancelLinkUpgrade {
         full: u32,
         reply: oneshot::Sender<Result<()>>,
@@ -226,9 +226,14 @@ enum Command {
     CancelActiveLinkUpgrade {
         reply: oneshot::Sender<Result<()>>,
     },
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     UpgradePhysical {
         params: UpgradePhysicalParams,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    RetireSecondary {
+        reason: String,
         reply: oneshot::Sender<Result<()>>,
     },
     Open {
