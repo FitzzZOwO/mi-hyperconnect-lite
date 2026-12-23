@@ -2262,6 +2262,7 @@ impl MiApp {
             let mut open = true;
             egui::Window::new("局域网设备")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .fixed_size(Vec2::new(372.0, 260.0))
@@ -2350,6 +2351,7 @@ impl MiApp {
             let mut open = true;
             egui::Window::new("运行日志")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .fixed_size(Vec2::new(388.0, 290.0))
@@ -2383,6 +2385,7 @@ impl MiApp {
             let mut open = true;
             egui::Window::new("日志诊断与反馈")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .fixed_size(Vec2::new(408.0, 440.0))

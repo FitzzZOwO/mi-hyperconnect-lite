@@ -100,8 +100,9 @@ fn handle_open_send_request(
     bcast_tx: &broadcast::Sender<DaemonEvent>,
     on_send: &(dyn Fn(&[PathBuf]) + Send + Sync),
 ) {
+    let already_open = send_clients.load(Ordering::Acquire) > 0;
     if !append_files.is_empty() {
-        if send_clients.load(Ordering::Acquire) == 0 {
+        if !already_open {
             let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
             for p in append_files {
                 if !g.pending_send_files.contains(p) {
@@ -112,7 +113,11 @@ fn handle_open_send_request(
             let _ = bcast_tx.send(DaemonEvent::AppendSendFiles(append_files.to_vec()));
         }
     }
-    on_send(append_files);
+    if !already_open {
+        on_send(append_files);
+    } else {
+        let _ = crate::win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版");
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -609,6 +614,20 @@ pub fn spawn_daemon_detached() -> Result<()> {
     Ok(())
 }
 
+fn spawn_reaped(mut cmd: std::process::Command, label: &str) {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            #[cfg(not(target_os = "windows"))]
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            #[cfg(target_os = "windows")]
+            let _ = &mut child;
+        }
+        Err(err) => tracing::warn!("{label}: {err:#}"),
+    }
+}
+
 pub fn spawn_settings_window() {
     if crate::win32_window::focus_existing_window_by_title("小米互联轻量版") {
         return;
@@ -626,7 +645,7 @@ pub fn spawn_settings_window() {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    mi_core::warn_on_err!(cmd.spawn(), "failed to launch settings window");
+    spawn_reaped(cmd, "failed to launch settings window");
 }
 
 /// Focus an existing Send Window or spawn a new `--send-ui` process.
@@ -652,7 +671,7 @@ pub fn focus_or_spawn_send_window(files: &[PathBuf]) {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    mi_core::warn_on_err!(cmd.spawn(), "failed to launch send window");
+    spawn_reaped(cmd, "failed to launch send window");
 }
 
 pub fn spawn_send_window(files: &[PathBuf]) {
@@ -696,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn open_send_broadcasts_when_client_exists_and_calls_callback_once() {
+    fn open_send_broadcasts_when_client_exists_and_skips_respawn() {
         let (bcast_tx, mut bcast_rx) = broadcast::channel(8);
         let snapshot = Mutex::new(DaemonSnapshot::default());
         let send_clients = AtomicUsize::new(1);
@@ -712,7 +731,9 @@ mod tests {
                 calls.fetch_add(1, Ordering::Relaxed);
             },
         );
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // When a send window client is already connected, broadcast instead of respawning
+        // (avoids recursive `--send-ui` fork loop when title focusing returns false).
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
         match bcast_rx.try_recv().unwrap() {
             DaemonEvent::AppendSendFiles(files) => assert_eq!(files, vec![file]),
             other => panic!("unexpected event: {other:?}"),
@@ -731,7 +752,7 @@ mod tests {
                 calls.fetch_add(1, Ordering::Relaxed);
             },
         );
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(snapshot.lock().unwrap().pending_send_files, vec![file2]);
     }
 
