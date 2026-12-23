@@ -280,11 +280,9 @@ impl QrLogin {
             !credentials.service_token.is_empty(),
             "authorization callback did not return serviceToken"
         );
-        save_private(
-            &self.directory.join("credentials.json"),
-            &serde_json::to_vec_pretty(&credentials)?,
-        )
-        .await?;
+        let encoded_creds =
+            super::secret_store::protect(&serde_json::to_vec_pretty(&credentials)?)?;
+        save_private(&self.directory.join("credentials.json"), &encoded_creds).await?;
         Ok(credentials)
     }
 }

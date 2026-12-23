@@ -244,10 +244,20 @@ pub struct Credentials {
 
 impl Credentials {
     pub async fn load(directory: impl AsRef<Path>) -> Result<Self> {
-        let bytes = tokio::fs::read(directory.as_ref().join("credentials.json"))
+        let path = directory.as_ref().join("credentials.json");
+        let raw = tokio::fs::read(&path)
             .await
             .context("read account credentials")?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let was_protected = super::secret_store::is_protected(&raw);
+        let plain = super::secret_store::unprotect(&raw)?;
+        let creds: Self = serde_json::from_slice(&plain)?;
+        if !was_protected
+            && let Ok(protected) = super::secret_store::protect(&plain)
+            && super::secret_store::is_protected(&protected)
+        {
+            let _ = save_private(&path, &protected).await;
+        }
+        Ok(creds)
     }
 
     pub fn cookie(&self) -> String {
@@ -316,9 +326,19 @@ impl Account {
             ),
             "local profile must be PC (4) or OTHER_PC (21)"
         );
-        let key_pem = tokio::fs::read_to_string(directory.join("device-key.pem")).await?;
+        let key_path = directory.join("device-key.pem");
+        let raw_key = tokio::fs::read(&key_path).await?;
+        let was_protected = super::secret_store::is_protected(&raw_key);
+        let key_pem = String::from_utf8(super::secret_store::unprotect(&raw_key)?)
+            .map_err(|e| anyhow::anyhow!("invalid stored private key UTF-8: {e}"))?;
         let pkey = SigningKey::from_pkcs8_pem(&key_pem)
             .map_err(|e| anyhow::anyhow!("failed to parse PKCS#8 device private key: {e}"))?;
+        if !was_protected
+            && let Ok(protected) = super::secret_store::protect(key_pem.as_bytes())
+            && super::secret_store::is_protected(&protected)
+        {
+            let _ = save_private(&key_path, &protected).await;
+        }
         let cert2 = Certificate::from_pem(&tokio::fs::read(directory.join("cert2.pem")).await?)?;
         let cert3 = Certificate::from_pem(&tokio::fs::read(directory.join("cert3.pem")).await?)?;
         let account = Self {
@@ -509,15 +529,27 @@ impl Account {
         );
         let key_path = directory.join("device-key.pem");
         let pkey = if key_path.exists() {
-            let pem = tokio::fs::read_to_string(&key_path).await?;
-            SigningKey::from_pkcs8_pem(&pem)
-                .map_err(|e| anyhow::anyhow!("invalid stored private key: {e}"))?
+            let raw = tokio::fs::read(&key_path).await?;
+            let was_protected = super::secret_store::is_protected(&raw);
+            let plain = super::secret_store::unprotect(&raw)?;
+            let pem = String::from_utf8(plain)
+                .map_err(|e| anyhow::anyhow!("invalid stored private key UTF-8: {e}"))?;
+            let key = SigningKey::from_pkcs8_pem(&pem)
+                .map_err(|e| anyhow::anyhow!("invalid stored private key: {e}"))?;
+            if !was_protected
+                && let Ok(protected) = super::secret_store::protect(pem.as_bytes())
+                && super::secret_store::is_protected(&protected)
+            {
+                let _ = save_private(&key_path, &protected).await;
+            }
+            key
         } else {
             let pkey = SigningKey::generate();
             let pem = pkey
                 .to_pkcs8_pem(LineEnding::LF)
                 .map_err(|e| anyhow::anyhow!("encode private key PEM failed: {e}"))?;
-            save_private(&key_path, pem.as_bytes()).await?;
+            let encoded = super::secret_store::protect(pem.as_bytes())?;
+            save_private(&key_path, &encoded).await?;
             pkey
         };
         let csr = build_csr_pem(
@@ -737,11 +769,8 @@ impl AccountStore {
         let id = format!("{}-{}", credentials.user_id.trim(), profile.slug());
         let target_dir = self.account_dir(&id)?;
         ensure_private_dir_sync(&target_dir)?;
-        save_private(
-            &target_dir.join("credentials.json"),
-            &serde_json::to_vec_pretty(credentials)?,
-        )
-        .await?;
+        let encoded_creds = super::secret_store::protect(&serde_json::to_vec_pretty(credentials)?)?;
+        save_private(&target_dir.join("credentials.json"), &encoded_creds).await?;
         let _ = tokio::fs::remove_dir_all(staging_dir).await;
         if !allow_commit() {
             return Ok(None);
@@ -801,11 +830,8 @@ impl AccountStore {
         let target_dir = self.account_dir(&id)?;
         let existed_before = target_dir.exists();
         ensure_private_dir_sync(&target_dir)?;
-        save_private(
-            &target_dir.join("credentials.json"),
-            &serde_json::to_vec_pretty(credentials)?,
-        )
-        .await?;
+        let encoded_creds = super::secret_store::protect(&serde_json::to_vec_pretty(credentials)?)?;
+        save_private(&target_dir.join("credentials.json"), &encoded_creds).await?;
         let account = match Account::register_profile(&target_dir, profile).await {
             Ok(account) => account,
             Err(err) => {

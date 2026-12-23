@@ -42,5 +42,8 @@ uuid.workspace = true
 x509-cert.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
 [build-dependencies]
 cc = "1"
