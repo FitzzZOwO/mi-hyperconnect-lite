@@ -29,14 +29,22 @@ pub(super) async fn serve(
     mut stopped: watch::Receiver<bool>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
-    if *stopped.borrow() {
+    if *stopped.borrow()
+        || !context
+            .service_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
         release(context, &channel).await;
         return Ok(());
     }
     let mut incoming = channel.subscribe();
     let result = async {
         loop {
-            if *stopped.borrow() {
+            if *stopped.borrow()
+                || !context
+                    .service_enabled
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
                 return Ok(());
             }
             let event = tokio::select! {
@@ -55,6 +63,12 @@ pub(super) async fn serve(
                     Err(_) => return Ok(()),
                 },
             };
+            if !context
+                .service_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(());
+            }
             let data = match event {
                 ChannelEvent::Closed(_) => return Ok(()),
                 ChannelEvent::Data(data) => data,

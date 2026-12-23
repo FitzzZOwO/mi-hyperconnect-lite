@@ -347,6 +347,7 @@ struct ClipboardInner {
     stop: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
+    control: tokio::sync::Mutex<()>,
 }
 impl Drop for ClipboardInner {
     fn drop(&mut self) {
@@ -359,6 +360,13 @@ pub struct Clipboard {
 }
 impl Clipboard {
     pub async fn open_with_cache(session: &Session, cache: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_cache_enabled(session, cache, true).await
+    }
+    pub async fn open_with_cache_enabled(
+        session: &Session,
+        cache: impl AsRef<Path>,
+        enabled: bool,
+    ) -> Result<Self> {
         let capability = session.peer_service_data(PHONE_SERVICE).context(
             "phone has not advertised the universalClipboard service; enable cross-device clipboard on the phone and reconnect",
         )?;
@@ -373,9 +381,9 @@ impl Clipboard {
         let (stop, stopped) = watch::channel(false);
         let incoming = session.events();
         session
-            .set_clipboard_active(true)
+            .set_clipboard_active(enabled)
             .await
-            .context("failed to activate UniversalClipboard channel")?;
+            .context("failed to configure UniversalClipboard channel")?;
         let (updates, _) = watch::channel(());
         let context = ContextData {
             session: session.clone(),
@@ -386,13 +394,15 @@ impl Clipboard {
             generation: Arc::new(AtomicU64::new(0)),
             updates,
             stop: stop.clone(),
-            service_enabled: Arc::new(AtomicBool::new(true)),
+            service_enabled: Arc::new(AtomicBool::new(enabled)),
             serve_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SERVE_HANDLERS)),
         };
         let task = tokio::spawn(run(context.clone(), stopped, state_tx, incoming));
-        session.report_phase(
-            "clipboard: universalClipboard enabled; text/HTML/images/files use dedicated service",
-        );
+        session.report_phase(if enabled {
+            "clipboard: universalClipboard enabled; text/HTML/images/files use dedicated service"
+        } else {
+            "clipboard: universalClipboard opened disabled (no inbound fetch until enabled)"
+        });
         Ok(Self {
             inner: Arc::new(ClipboardInner {
                 context,
@@ -402,8 +412,38 @@ impl Clipboard {
                 stop,
                 task: Mutex::new(Some(task)),
                 closed: AtomicBool::new(false),
+                control: tokio::sync::Mutex::new(()),
             }),
         })
+    }
+    pub async fn set_enabled(&self, enabled: bool) -> Result<()> {
+        let _control = self.inner.control.lock().await;
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let context = &self.inner.context;
+        if !enabled {
+            context.service_enabled.store(false, Ordering::Release);
+            context.generation.fetch_add(1, Ordering::AcqRel);
+            context.updates.send_replace(());
+            crate::common::lock_or_recover(&context.local, "clipboard.local").clear();
+            let channels = std::mem::take(&mut *crate::common::lock_or_recover(
+                &context.channels,
+                "clipboard.channels",
+            ));
+            for channel in channels {
+                let _ = channel.close().await;
+            }
+        }
+        context
+            .session
+            .set_clipboard_active(enabled)
+            .await
+            .context("failed to update UniversalClipboard active state")?;
+        if enabled {
+            context.service_enabled.store(true, Ordering::Release);
+        }
+        Ok(())
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClipboardContent> {
         crate::common::lock_or_recover(&self.inner.initial, "clipboard.initial")
@@ -424,6 +464,11 @@ impl Clipboard {
         .await
     }
     pub async fn publish(&self, content: &ClipboardContent) -> Result<()> {
+        let _control = self.inner.control.lock().await;
+        ensure!(
+            self.inner.context.service_enabled.load(Ordering::Acquire),
+            "clipboard sync is disabled"
+        );
         ensure!(
             !self.inner.closed.load(Ordering::Acquire),
             "clipboard sync has stopped"
@@ -492,7 +537,10 @@ impl Clipboard {
         if self.inner.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let deactivated = deactivate(&self.inner.context).await;
+        let deactivated = {
+            let _control = self.inner.control.lock().await;
+            deactivate(&self.inner.context).await
+        };
         self.inner.stop.send_replace(true);
         let task = crate::common::lock_or_recover(&self.inner.task, "clipboard.task").take();
         if let Some(task) = task {
@@ -516,7 +564,11 @@ async fn run(
             _ = stopped.changed() => break "sync stopped".to_owned(),
             event = incoming.recv() => match event {
                 Ok(SessionEvent::Disconnected(reason)) => break reason,
-                Ok(SessionEvent::Networking { module: 1, data }) => match TopicAdvertisement::decode(&data) {
+                Ok(SessionEvent::Networking { module: 1, data }) => {
+                    if !context.service_enabled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    match TopicAdvertisement::decode(&data) {
                     Ok(items) => for metadata in items {
                         context.session.report_phase(format!("clipboard: phone metadata sequence={} items={} extend={} advanced={}", metadata.sequence, metadata.mimes.len(), metadata.extended.len(), metadata.advanced));
                         let generation = context.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -527,8 +579,12 @@ async fn run(
                         }
                         let next = context.clone(); let stop = stopped.clone(); let updates = context.updates.subscribe();
                         jobs.spawn(async move {
+                            if !next.service_enabled.load(Ordering::Acquire) {
+                                return Ok::<(), anyhow::Error>(());
+                            }
                             let content = fetch(&next, &metadata, stop.clone(), generation, updates).await?;
                             if !*stop.borrow()
+                                && next.service_enabled.load(Ordering::Acquire)
                                 && next.generation.load(Ordering::Acquire) == generation
                                 && let Some(content) = content
                             {
@@ -538,6 +594,7 @@ async fn run(
                         });
                     },
                     Err(error) => context.session.report_phase(format!("clipboard metadata decode failed: {error:#}")),
+                }
                 },
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -552,6 +609,9 @@ async fn run(
             },
             channel = &mut acceptance => {
                 match channel {
+                    Ok(channel) if !context.service_enabled.load(Ordering::Acquire) => {
+                        let _ = channel.close().await;
+                    }
                     Ok(channel) => {
                         match context.serve_semaphore.clone().try_acquire_owned() {
                             Ok(permit) => {
@@ -615,7 +675,7 @@ async fn with_channel(
     stopped: &mut watch::Receiver<bool>,
     updates: &mut watch::Receiver<()>,
 ) -> Result<Option<Channel>> {
-    if *stopped.borrow() {
+    if *stopped.borrow() || !context.service_enabled.load(Ordering::Acquire) {
         return Ok(None);
     }
     context
@@ -626,7 +686,7 @@ async fn with_channel(
         _ = updates.changed() => return Ok(None),
         result = context.session.open_channel(PHONE_SERVICE, crate::session::TRUST_PAIR, context.session.sdk_platform()) => result?,
     };
-    if *stopped.borrow() {
+    if *stopped.borrow() || !context.service_enabled.load(Ordering::Acquire) {
         let _ = channel.close().await;
         return Ok(None);
     }

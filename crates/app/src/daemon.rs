@@ -1535,7 +1535,7 @@ where
                                     active_send_aborts.push(send_handle.abort_handle());
                                 }
                                 DaemonCommand::UpdateConfig(new_cfg) => {
-                                    let (autostart_changed, shell_changed, re_enabled_sync) = {
+                                    let (autostart_changed, shell_changed, re_enabled_sync, sync_changed, sync_enabled) = {
                                         let mut g = lock_unpoisoned(&cfg);
                                         let prev_sync = g.clipboard_sync_enabled;
                                         let clean = sanitize_updated_config(new_cfg, &g);
@@ -1549,11 +1549,19 @@ where
                                             clean.auto_accept_incoming,
                                             Ordering::Release,
                                         );
+                                        let sync_enabled = clean.clipboard_sync_enabled;
                                         *g = clean;
-                                        (a, s, re_sync)
+                                        (a, s, re_sync, prev_sync != sync_enabled, sync_enabled)
                                     };
                                     if re_enabled_sync {
                                         cb_state.reset_baseline();
+                                    }
+                                    if sync_changed {
+                                        let peers: Vec<_> = lock_unpoisoned(&cb_state.peers).values()
+                                            .map(|(_, _, cb)| cb.clone()).collect();
+                                        for cb in peers {
+                                            mi_core::warn_on_err!(cb.set_enabled(sync_enabled).await, "更新剪贴板协议状态失败");
+                                        }
                                     }
                                     if let Some(ref tx) = cfg_save_tx
                                         && let Err(err) = tx
@@ -1843,7 +1851,10 @@ where
             if epoch_cb.load(Ordering::Acquire) != peer_epoch {
                 return;
             }
-            let Ok(cb) = Clipboard::open_with_cache(&sess_cb, &cb_state.cache_dir).await else {
+            let enabled = lock_unpoisoned(&cfg).clipboard_sync_enabled;
+            let Ok(cb) =
+                Clipboard::open_with_cache_enabled(&sess_cb, &cb_state.cache_dir, enabled).await
+            else {
                 emit(DaemonEvent::Log(format!(
                     "剪贴板通道未就绪 ({peer_label})，请确认对端已开启跨设备剪贴板。"
                 )));
@@ -1860,6 +1871,13 @@ where
                 key,
                 peer_gen,
             };
+            let current_enabled = lock_unpoisoned(&cfg).clipboard_sync_enabled;
+            if current_enabled != enabled {
+                mi_core::warn_on_err!(
+                    cb.set_enabled(current_enabled).await,
+                    "初始化后更新剪贴板协议状态失败"
+                );
+            }
             emit(DaemonEvent::Log(format!(
                 "跨设备剪贴板通道已连接：{peer_label}"
             )));
